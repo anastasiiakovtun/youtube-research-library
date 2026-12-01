@@ -34,8 +34,8 @@ async function transcribe(source: File | string) {
 
   error.value = ''
   const fromYouTube = typeof source === 'string'
-  if (!fromYouTube && (source.size === 0 || source.size > 25 * 1024 * 1024)) {
-    error.value = 'Choose a nonempty file up to 25 MiB.'
+  if (!fromYouTube && source.size === 0) {
+    error.value = 'Choose a nonempty file.'
     return
   }
 
@@ -68,7 +68,10 @@ async function transcribe(source: File | string) {
 
 function formatTime(milliseconds: number, tenths = false) {
   const seconds = Math.floor(milliseconds / 1000)
-  const time = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  const prefix = hours ? hours + ':' + String(minutes).padStart(2, '0') : String(minutes)
+  const time = prefix + ':' + String(seconds % 60).padStart(2, '0')
   return tenths ? time + '.' + (Math.floor(milliseconds / 100) % 10) : time
 }
 
@@ -109,6 +112,7 @@ function createNote(segment: Segment) {
       <p v-if="activeSource === 'video'">Downloading and transcribing the video…</p>
       <p v-else-if="activeSource === 'clip'">Transcribing the clip…</p>
     </div>
+    <p v-if="activeSource">Keep this page open while transcription runs.</p>
     <p v-if="error" class="transcription-error" role="alert">{{ error }}</p>
 
     <section v-if="transcript" class="transcript" aria-labelledby="transcript-heading">

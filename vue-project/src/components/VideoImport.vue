@@ -84,7 +84,7 @@ function previewVideo() {
           rel="noopener noreferrer"
         >Open on YouTube</a>
       </div>
-      <p class="hint">Use a video up to 60 seconds that you’re allowed to download.</p>
+      <p class="hint">Use a video you’re allowed to download.</p>
     </div>
   </section>
 </template>

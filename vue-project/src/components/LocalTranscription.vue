@@ -16,7 +16,7 @@ function chooseClip(event: Event) {
 
     <form :aria-busy="isTranscribing" @submit.prevent="selectedClip && emit('transcribe', selectedClip)">
       <label for="local-clip">Audio or video file</label>
-      <p id="clip-limits" class="hint">Up to 60 seconds of audio and 25 MiB.</p>
+      <p id="clip-limits" class="hint">Up to 4 hours of audio and 512 MiB.</p>
       <div class="clip-controls">
         <input
           id="local-clip"

@@ -8,8 +8,11 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-const maxUploadBytes = 25 * 1024 * 1024
-const maxAudioSeconds = 60
+const maxUploadBytes = 512 * 1024 * 1024
+const maxAudioSeconds = 4 * 60 * 60
+const chunkMilliseconds = 5 * 60 * 1000
+const overlapMilliseconds = 10 * 1000
+const pausePaddingMilliseconds = 250
 const maxVideoRequestBytes = 256
 const modelPath = process.env.WHISPER_MODEL || join(homedir(), 'Downloads', 'ggml-small-q5_1.bin')
 const port = Number(process.env.PORT ?? 3001)
@@ -18,6 +21,39 @@ let busy = false
 function send(response, status, data) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
   response.end(JSON.stringify(data))
+}
+
+function planChunks(durationMs, silenceLog) {
+  const ranges = []
+  let rangeStart = 0
+
+  for (const [, event, seconds] of silenceLog.matchAll(/silence_(start|end):\s*(-?\d+(?:\.\d+)?)/g)) {
+    const time = Math.min(durationMs, Math.max(0, Math.round(Number(seconds) * 1000)))
+    if (event === 'end') {
+      rangeStart = Math.max(0, time - pausePaddingMilliseconds)
+    } else {
+      if (time > rangeStart) {
+        ranges.push([rangeStart, Math.min(durationMs, time + pausePaddingMilliseconds)])
+      }
+      rangeStart = durationMs
+    }
+  }
+
+  if (rangeStart < durationMs) ranges.push([rangeStart, durationMs])
+
+  return ranges.flatMap(([rangeStart, rangeEnd]) => {
+    const chunks = []
+    for (let coreStart = rangeStart; coreStart < rangeEnd; coreStart += chunkMilliseconds) {
+      const coreEnd = Math.min(rangeEnd, coreStart + chunkMilliseconds)
+      chunks.push({
+        coreStart,
+        coreEnd,
+        windowStart: Math.max(rangeStart, coreStart - overlapMilliseconds),
+        windowEnd: Math.min(rangeEnd, coreEnd + overlapMilliseconds),
+      })
+    }
+    return chunks
+  })
 }
 
 async function transcribe(request, response, fromYouTube) {
@@ -32,7 +68,7 @@ async function transcribe(request, response, fromYouTube) {
   }
 
   if (size > (fromYouTube ? maxVideoRequestBytes : maxUploadBytes)) {
-    return send(response, 413, { error: fromYouTube ? 'The video request is too large.' : 'Choose a file up to 25 MiB.' })
+    return send(response, 413, { error: fromYouTube ? 'The video request is too large.' : 'Choose a file up to 512 MiB.' })
   }
 
   if (busy) {
@@ -69,7 +105,6 @@ async function transcribe(request, response, fromYouTube) {
     workDir = await mkdtemp(join(tmpdir(), 'yt-transcribe-'))
     let input = join(workDir, 'input.media')
     const audio = join(workDir, 'audio.wav')
-    const output = join(workDir, 'transcript')
     const options = { signal: controller.signal, timeout: 30_000 }
     if (videoId) {
       stage = 'yt-dlp'
@@ -80,17 +115,17 @@ async function transcribe(request, response, fromYouTube) {
         '--socket-timeout', '10', '--retries', '1', '--fragment-retries', '1',
         '--output', join(workDir, 'source.%(ext)s'), '--print', 'after_move:filepath',
         '--', 'https://www.youtube.com/watch?v=' + videoId,
-      ], { ...options, timeout: 60_000 })
+      ], { ...options, timeout: 10 * 60_000 })
       const downloaded = stdout.trim()
       if (!downloaded) {
-        return send(response, 422, { error: 'Choose an available, non-live YouTube video up to 60 seconds with audio up to 25 MiB.' })
+        return send(response, 422, { error: 'Choose an available, non-live YouTube video up to 4 hours with audio up to 512 MiB.' })
       }
 
       input = resolve(downloaded)
       if (dirname(input) !== workDir) throw new Error('Unexpected download path')
       const media = await stat(input)
       if (!media.isFile() || media.size > maxUploadBytes) {
-        return send(response, 422, { error: 'Choose a YouTube video with audio up to 25 MiB.' })
+        return send(response, 422, { error: 'Choose a YouTube video with audio up to 512 MiB.' })
       }
     } else {
       await pipeline(request, createWriteStream(input, { mode: 0o600 }), { signal: controller.signal })
@@ -103,7 +138,7 @@ async function transcribe(request, response, fromYouTube) {
       '-format_whitelist', 'mov,mp3,wav,aiff,matroska,webm,ogg,flac,aac',
       '-i', input, '-map', '0:a:0', '-vn', '-t', String(maxAudioSeconds + 1),
       '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audio,
-    ], options)
+    ], { ...options, timeout: 2 * 60_000 })
 
     stage = 'ffprobe'
     const { stdout } = await run('ffprobe', [
@@ -115,22 +150,72 @@ async function transcribe(request, response, fromYouTube) {
     }
 
     if (duration > maxAudioSeconds) {
-      return send(response, 422, { error: 'Choose a clip with up to 60 seconds of audio.' })
+      return send(response, 422, { error: 'Choose a clip with up to 4 hours of audio.' })
     }
 
-    stage = 'whisper-cli'
-    await run('whisper-cli', [
-      '-m', modelPath, '-f', audio, '-l', 'auto', '-np', '-oj', '-of', output,
-    ], { ...options, timeout: 120_000 })
+    const durationMs = Math.round(duration * 1000)
+    let silenceLog = ''
+    if (durationMs > chunkMilliseconds) {
+      // Split at sustained near-silence without losing the source timeline.
+      stage = 'ffmpeg'
+      const { stderr } = await run('ffmpeg', [
+        '-nostdin', '-hide_banner', '-nostats', '-i', audio,
+        '-af', 'silencedetect=noise=-60dB:d=8', '-f', 'null', '-',
+      ], { ...options, timeout: 2 * 60_000 })
+      silenceLog = stderr
+    }
 
-    const transcript = JSON.parse(await readFile(output + '.json', 'utf8'))
-    const segments = transcript.transcription.map(({ offsets, text }) => ({
-      startMs: offsets.from,
-      endMs: offsets.to,
-      text: text.trim(),
-    }))
+    const segments = []
+    const lastByText = new Map()
+    let language
 
-    return send(response, 200, { language: transcript.result.language, segments })
+    for (const { coreStart, coreEnd, windowStart, windowEnd } of planChunks(durationMs, silenceLog)) {
+      let chunk = audio
+
+      if (windowStart > 0 || windowEnd < durationMs) {
+        stage = 'ffmpeg'
+        chunk = join(workDir, 'chunk.wav')
+        await run('ffmpeg', [
+          '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+          '-ss', (windowStart / 1000).toFixed(3), '-i', audio,
+          '-t', ((windowEnd - windowStart) / 1000).toFixed(3), '-c:a', 'pcm_s16le', chunk,
+        ], options)
+      }
+
+      stage = 'whisper-cli'
+      const output = join(workDir, 'transcript-' + coreStart)
+      await run('whisper-cli', [
+        '-m', modelPath, '-f', chunk, '-l', 'auto', '-np', '-oj', '-of', output,
+      ], { ...options, timeout: 10 * 60_000 })
+
+      const transcript = JSON.parse(await readFile(output + '.json', 'utf8'))
+      language ??= transcript.result.language
+
+      for (const { offsets, text } of transcript.transcription) {
+        const startMs = Math.min(windowEnd, windowStart + Math.max(0, offsets.from))
+        const endMs = Math.min(windowEnd, windowStart + Math.max(offsets.from, offsets.to, 0))
+        const midpoint = (startMs + endMs) / 2
+        // The extra audio supplies context. Each segment belongs to the core window containing its midpoint.
+        if (midpoint < coreStart || (midpoint >= coreEnd && windowEnd > coreEnd)) continue
+
+        const content = text.trim()
+        if (!content) continue
+        const key = content.toLowerCase().replace(/\s+/g, ' ')
+        const previous = lastByText.get(key)
+        if (previous && previous.coreStart !== coreStart && startMs < previous.segment.endMs && previous.segment.startMs < endMs) {
+          previous.segment.startMs = Math.min(previous.segment.startMs, startMs)
+          previous.segment.endMs = Math.max(previous.segment.endMs, endMs)
+          continue
+        }
+
+        const segment = { startMs, endMs, text: content }
+        segments.push(segment)
+        lastByText.set(key, { coreStart, segment })
+      }
+    }
+
+    segments.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
+    return send(response, 200, { language: language ?? null, segments })
   } catch (error) {
     if (controller.signal.aborted || response.destroyed) return
 
@@ -151,7 +236,7 @@ async function transcribe(request, response, fromYouTube) {
     }
 
     if (stage === 'ffmpeg') {
-      return send(response, 422, { error: 'FFmpeg could not read the audio. Try a short MP4, WAV or MP3.' })
+      return send(response, 422, { error: 'FFmpeg could not read the audio. Try an MP4, WAV or MP3 with a readable audio track.' })
     }
 
     console.error('Transcription failed during ' + stage)
