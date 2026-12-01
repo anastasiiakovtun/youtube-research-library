@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import LocalTranscription from './components/LocalTranscription.vue'
+import SpeakingNote from './components/SpeakingNote.vue'
 import VideoImport from './components/VideoImport.vue'
 
 interface Segment {
@@ -14,6 +15,15 @@ interface TranscriptionResponse {
   error?: string
 }
 
+interface NoteDraft {
+  id: number
+  text: string
+  sourceLabel: string
+  timeLabel: string
+  sourceUrl?: string
+}
+
+const notes = ref<NoteDraft[]>([])
 const transcript = ref<{ label: string; videoId?: string; segments: Segment[] } | null>(null)
 const activeSource = ref<'video' | 'clip' | null>(null)
 const error = ref('')
@@ -56,13 +66,36 @@ async function transcribe(source: File | string) {
   }
 }
 
-function formatTime(milliseconds: number) {
+function formatTime(milliseconds: number, tenths = false) {
   const seconds = Math.floor(milliseconds / 1000)
-  return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+  const time = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+  return tenths ? time + '.' + (Math.floor(milliseconds / 100) % 10) : time
+}
+
+function formatRange({ startMs, endMs }: Segment) {
+  if (endMs <= startMs) return formatTime(startMs, true)
+  if (endMs - startMs < 1000) {
+    const displayedEnd = Math.ceil(endMs / 100) * 100
+    return formatTime(startMs, true) + '–' + formatTime(displayedEnd, true)
+  }
+  return formatTime(startMs) + '–' + formatTime(endMs)
 }
 
 function videoTimestamp(videoId: string, milliseconds: number) {
   return 'https://www.youtube.com/watch?v=' + videoId + '&t=' + Math.floor(milliseconds / 1000)
+}
+
+function createNote(segment: Segment) {
+  const source = transcript.value
+  if (!source) return
+
+  notes.value.push({
+    id: notes.value.length + 1,
+    text: '',
+    sourceLabel: source.videoId ? 'YouTube' : source.label,
+    timeLabel: formatRange(segment),
+    sourceUrl: source.videoId ? videoTimestamp(source.videoId, segment.startMs) : undefined,
+  })
 }
 </script>
 
@@ -89,11 +122,29 @@ function videoTimestamp(videoId: string, milliseconds: number) {
             :href="videoTimestamp(transcript.videoId, segment.startMs)"
             target="_blank"
             rel="noopener noreferrer"
-          >{{ formatTime(segment.startMs) }}–{{ formatTime(segment.endMs) }}</a>
-          <span v-else class="time">{{ formatTime(segment.startMs) }}–{{ formatTime(segment.endMs) }}</span>
+          >{{ formatRange(segment) }}</a>
+          <span v-else class="time">{{ formatRange(segment) }}</span>
           <p>{{ segment.text }}</p>
+          <button
+            type="button"
+            class="create-note"
+            :aria-label="'Create note for ' + formatRange(segment)"
+            @click="createNote(segment)"
+          >Create note</button>
         </li>
       </ol>
+    </section>
+
+    <section v-if="notes.length" class="speaking-notes" aria-labelledby="notes-heading">
+      <h2 id="notes-heading">Speaking notes</h2>
+      <SpeakingNote
+        v-for="note in notes"
+        :key="note.id"
+        v-model="note.text"
+        :source-label="note.sourceLabel"
+        :time-label="note.timeLabel"
+        :source-url="note.sourceUrl"
+      />
     </section>
   </main>
 </template>
@@ -159,5 +210,20 @@ h1 {
 
 .transcript a.time {
   color: #164675;
+}
+
+.create-note {
+  align-self: flex-start;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid #838b8d;
+  border-radius: 0.4rem;
+  background: white;
+  color: #164675;
+  font: inherit;
+  cursor: pointer;
+}
+
+.speaking-notes {
+  margin-top: 2rem;
 }
 </style>
