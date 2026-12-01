@@ -8,7 +8,9 @@ From the repository root, start the backend.
 node server/index.mjs
 ```
 
-Send the contents of a local file from a second terminal. The API accepts one clip at a time, with up to 25 MiB and 60 seconds of audio.
+With the backend running, start Vue with `npm run dev` from `vue-project/`. Open the URL Vite prints and use **Transcribe a local clip**. If you change the backend `PORT`, set `TRANSCRIPTION_PORT` to the same value when starting Vite.
+
+You can also send the contents of a local file from a second terminal. The API accepts one clip at a time, with up to 25 MiB and 60 seconds of audio.
 
 ```sh
 curl --fail-with-body \

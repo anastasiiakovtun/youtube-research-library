@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LocalTranscription from './components/LocalTranscription.vue'
 import VideoImport from './components/VideoImport.vue'
 </script>
 
@@ -6,6 +7,7 @@ import VideoImport from './components/VideoImport.vue'
   <main class="library">
     <h1>YouTube Research Library</h1>
     <VideoImport />
+    <LocalTranscription />
   </main>
 </template>
 
