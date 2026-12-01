@@ -30,7 +30,7 @@ function planChunks(durationMs, silenceLog) {
   for (const [, event, seconds] of silenceLog.matchAll(/silence_(start|end):\s*(-?\d+(?:\.\d+)?)/g)) {
     const time = Math.min(durationMs, Math.max(0, Math.round(Number(seconds) * 1000)))
     if (event === 'end') {
-      rangeStart = Math.max(0, time - pausePaddingMilliseconds)
+      rangeStart = time === durationMs ? durationMs : Math.max(0, time - pausePaddingMilliseconds)
     } else {
       if (time > rangeStart) {
         ranges.push([rangeStart, Math.min(durationMs, time + pausePaddingMilliseconds)])
