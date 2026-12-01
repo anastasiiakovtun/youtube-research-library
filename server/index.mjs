@@ -1,15 +1,16 @@
 import { execFile } from 'node:child_process'
 import { constants, createWriteStream } from 'node:fs'
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 const maxUploadBytes = 25 * 1024 * 1024
 const maxAudioSeconds = 60
+const maxVideoRequestBytes = 256
 const modelPath = process.env.WHISPER_MODEL || join(homedir(), 'Downloads', 'ggml-small-q5_1.bin')
 const port = Number(process.env.PORT ?? 3001)
 let busy = false
@@ -19,18 +20,19 @@ function send(response, status, data) {
   response.end(JSON.stringify(data))
 }
 
-async function transcribe(request, response) {
+async function transcribe(request, response, fromYouTube) {
   const size = Number(request.headers['content-length'])
-  if (request.headers['content-type'] !== 'application/octet-stream') {
-    return send(response, 415, { error: 'Send a local audio or video file as application/octet-stream.' })
+  const contentType = fromYouTube ? 'application/json' : 'application/octet-stream'
+  if (request.headers['content-type'] !== contentType) {
+    return send(response, 415, { error: 'Send the request as ' + contentType + '.' })
   }
 
   if (!Number.isSafeInteger(size) || size < 1) {
-    return send(response, 400, { error: 'Send a nonempty file with a Content-Length header.' })
+    return send(response, 400, { error: 'Send a nonempty request with a Content-Length header.' })
   }
 
-  if (size > maxUploadBytes) {
-    return send(response, 413, { error: 'Choose a file up to 25 MiB.' })
+  if (size > (fromYouTube ? maxVideoRequestBytes : maxUploadBytes)) {
+    return send(response, 413, { error: fromYouTube ? 'The video request is too large.' : 'Choose a file up to 25 MiB.' })
   }
 
   if (busy) {
@@ -44,17 +46,55 @@ async function transcribe(request, response) {
   })
 
   let workDir
-  let stage = 'model'
+  let stage = 'request'
 
   try {
+    let videoId
+    if (fromYouTube) {
+      let body = ''
+      for await (const chunk of request) body += chunk.toString('utf8')
+      try {
+        videoId = JSON.parse(body)?.videoId
+      } catch {
+        return send(response, 400, { error: 'Send a valid JSON video request.' })
+      }
+      if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+        return send(response, 400, { error: 'Choose a valid YouTube video.' })
+      }
+    }
+
+    stage = 'model'
     await access(modelPath, constants.R_OK)
     stage = 'upload'
     workDir = await mkdtemp(join(tmpdir(), 'yt-transcribe-'))
-    const input = join(workDir, 'input.media')
+    let input = join(workDir, 'input.media')
     const audio = join(workDir, 'audio.wav')
     const output = join(workDir, 'transcript')
     const options = { signal: controller.signal, timeout: 30_000 }
-    await pipeline(request, createWriteStream(input, { mode: 0o600 }), { signal: controller.signal })
+    if (videoId) {
+      stage = 'yt-dlp'
+      const { stdout } = await run('yt-dlp', [
+        '--ignore-config', '--no-playlist', '--no-simulate',
+        '--format', 'bestaudio/best', '--max-filesize', String(maxUploadBytes),
+        '--match-filters', 'duration <= ' + maxAudioSeconds + ' & !is_live',
+        '--socket-timeout', '10', '--retries', '1', '--fragment-retries', '1',
+        '--output', join(workDir, 'source.%(ext)s'), '--print', 'after_move:filepath',
+        '--', 'https://www.youtube.com/watch?v=' + videoId,
+      ], { ...options, timeout: 60_000 })
+      const downloaded = stdout.trim()
+      if (!downloaded) {
+        return send(response, 422, { error: 'Choose an available, non-live YouTube video up to 60 seconds with audio up to 25 MiB.' })
+      }
+
+      input = resolve(downloaded)
+      if (dirname(input) !== workDir) throw new Error('Unexpected download path')
+      const media = await stat(input)
+      if (!media.isFile() || media.size > maxUploadBytes) {
+        return send(response, 422, { error: 'Choose a YouTube video with audio up to 25 MiB.' })
+      }
+    } else {
+      await pipeline(request, createWriteStream(input, { mode: 0o600 }), { signal: controller.signal })
+    }
 
     stage = 'ffmpeg'
     await run('ffmpeg', [
@@ -102,6 +142,14 @@ async function transcribe(request, response) {
       return send(response, 503, { error: stage + ' is unavailable. Check that it is installed and on PATH.' })
     }
 
+    if (error.killed) {
+      return send(response, 504, { error: stage + ' timed out. Try a shorter clip.' })
+    }
+
+    if (stage === 'yt-dlp') {
+      return send(response, 422, { error: 'YouTube audio could not be downloaded. Try a different permitted video or a local clip.' })
+    }
+
     if (stage === 'ffmpeg') {
       return send(response, 422, { error: 'FFmpeg could not read the audio. Try a short MP4, WAV or MP3.' })
     }
@@ -129,8 +177,9 @@ const server = createServer({ requestTimeout: 60_000 }, async (request, response
     return send(response, 403, { error: 'Only local requests are supported.' })
   }
 
-  if (request.method === 'POST' && request.url === '/api/transcribe') {
-    return transcribe(request, response)
+  const fromYouTube = request.url === '/api/transcribe/youtube'
+  if (request.method === 'POST' && (fromYouTube || request.url === '/api/transcribe')) {
+    return transcribe(request, response, fromYouTube)
   }
 
   return send(response, 404, { error: 'Endpoint not found.' })

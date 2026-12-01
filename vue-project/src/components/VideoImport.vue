@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
+defineProps<{ isTranscribing: boolean }>()
+const emit = defineEmits<{ transcribe: [videoId: string] }>()
+
 const sourceUrl = ref('')
 const videoId = ref('')
 const error = ref('')
@@ -71,11 +74,17 @@ function previewVideo() {
         referrerpolicy="strict-origin-when-cross-origin"
         allowfullscreen
       ></iframe>
-      <a
-        :href="'https://www.youtube.com/watch?v=' + videoId"
-        target="_blank"
-        rel="noopener noreferrer"
-      >Open on YouTube</a>
+      <div class="preview-actions">
+        <button type="button" :disabled="isTranscribing" @click="emit('transcribe', videoId)">
+          Transcribe video
+        </button>
+        <a
+          :href="'https://www.youtube.com/watch?v=' + videoId"
+          target="_blank"
+          rel="noopener noreferrer"
+        >Open on YouTube</a>
+      </div>
+      <p class="hint">Use a video up to 60 seconds that you’re allowed to download.</p>
     </div>
   </section>
 </template>
@@ -136,5 +145,20 @@ iframe {
 
 a {
   color: #164675;
+}
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hint {
+  color: #495760;
 }
 </style>
